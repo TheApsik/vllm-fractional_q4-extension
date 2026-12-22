@@ -218,6 +218,54 @@ MODEL=<target> DFLASH_MODEL=<draft> ./serve-dflash.sh
 
 See the header of each script for the full list of options and overrides.
 
+## Performance
+
+Numbers below come from a single production log
+(`serve-dflash-20261222-110611.log`): the server started, CUDA-graph
+capture completed, and requests were served end-to-end. They are
+**startup / capacity** figures, not a controlled `vllm bench serve` run —
+the log contains no `vllm bench` output and no request-level latency
+histograms, so no tok/s, TTFT, or ITL claims are made here.
+
+### Setup
+
+| | |
+|---|---|
+| Model | `muse-glimmer` (fractional_q4, bf16 compute) + `assistant` INT4 DFlash drafter |
+| Hardware | Intel XPU (Battlemage), 31.25 GiB total, single device (`tensor_parallel_size=1`) |
+| vLLM | `0.36.0rc1.dev461+gdd32042a1`, PyTorch 2.15.0+xpu, Python 3.14.4 |
+| Speculative decoding | DFlash, 15 speculative tokens |
+| Context / KV cache | `--max-model-len 393216`, fp8 KV cache, prefix caching on |
+| Batching | `--gpu-memory-utilization 0.95`, `--max-num-batched-tokens 8192`, `--max-num-seqs 64` |
+
+### Observed
+
+| Metric | Value |
+|---|---|
+| Checkpoint load (target, 4 shards) | ~2 s (1.86 it/s) |
+| Memory profiling | 66.51 s |
+| Weights in GPU memory | 20.2 GiB (non-KV total: 26.6 GiB) |
+| Available KV cache | 3.09 GiB → 412,485 tokens, 1.05× concurrency at 393,216-token requests |
+| CUDA-graph capture (PIECEWISE, 51 shapes) | ~11 s |
+| First request | ~10 s after server start (`Iteration(0)`, 398 context tokens) |
+| Total time to first request | ~2 min from process start (11:06:14 → 11:08:20) |
+
+The 66.51 s profiling phase dominates startup; checkpoint loading itself is
+negligible. Because the CUDA-graph memory estimate was disabled
+(`VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0`), the full 3.09 GiB KV budget
+was available instead of the ~1.49–1.75 GiB left when the estimate ran.
+
+### Load seen in the log
+
+The session ran from 11:08:20 to 12:02:04 with 10,169 engine iterations
+logged (9,985 with generation tokens). The sampled iteration lines show
+single-request interactive traffic (max 1 context / 2 generation requests,
+max 8,192 context tokens and 32 generation tokens per iteration) — i.e.
+the log demonstrates correctness under chat load, not throughput under
+concurrency. A proper benchmark with `vllm bench serve` (at several
+`--request-rate` / concurrency levels, with and without DFlash) is still
+to be run; treat this section as a startup/capacity baseline until then.
+
 ## Intel XPU
 
 The plugin works on Intel XPU via the native oneDNN `int4_gemm_w4a16` op
