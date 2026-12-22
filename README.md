@@ -222,10 +222,11 @@ See the header of each script for the full list of options and overrides.
 
 Numbers below come from a single production log
 (`serve-dflash-20261222-110611.log`): the server started, CUDA-graph
-capture completed, and requests were served end-to-end. They are
-**startup / capacity** figures, not a controlled `vllm bench serve` run —
-the log contains no `vllm bench` output and no request-level latency
-histograms, so no tok/s, TTFT, or ITL claims are made here.
+capture completed, and requests were served end-to-end. The tok/s figures
+are derived from the engine's per-iteration log lines (context /
+generation token counts, 1-second timestamps), so they are wall-clock
+averages over a real interactive session — not a controlled
+`vllm bench serve` run, and no TTFT/ITL histograms are available.
 
 ### Setup
 
@@ -255,16 +256,27 @@ negligible. Because the CUDA-graph memory estimate was disabled
 (`VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0`), the full 3.09 GiB KV budget
 was available instead of the ~1.49–1.75 GiB left when the estimate ran.
 
-### Load seen in the log
+### Throughput (from iteration log lines)
 
-The session ran from 11:08:20 to 12:02:04 with 10,169 engine iterations
-logged (9,985 with generation tokens). The sampled iteration lines show
-single-request interactive traffic (max 1 context / 2 generation requests,
-max 8,192 context tokens and 32 generation tokens per iteration) — i.e.
-the log demonstrates correctness under chat load, not throughput under
-concurrency. A proper benchmark with `vllm bench serve` (at several
-`--request-rate` / concurrency levels, with and without DFlash) is still
-to be run; treat this section as a startup/capacity baseline until then.
+The session ran from 11:08:20 to 12:02:04 — 3,402 s, 10,892 engine
+iterations, all of them doing work (no idle gaps at 1-second resolution).
+Derived averages over the whole session:
+
+| Metric | Value | Basis |
+|---|---|---|
+| Prompt processing | **211 tok/s** | 717,934 context tokens / 3,402 s |
+| Token generation | **54 tok/s** | 182,224 generation tokens / 3,402 s |
+| Generation per iteration | 17.0 tokens | DFlash speculatively accepts ~17 tokens per step on average |
+| Prompt per iteration | 3,452 tokens | 208 context iterations, up to 8,192 tokens (chunked prefill) |
+
+These are **session averages under interactive chat load**, not peak
+throughput: traffic was single-request (max 1 context / 2 generation
+requests per iteration), so generation tok/s here reflects one decode
+stream with DFlash, and prompt tok/s is diluted by decode time between
+prompts. The prompt rate is therefore a lower bound on prefill speed;
+a saturated `vllm bench serve` run (several concurrency levels, with and
+without DFlash) is still to be run to measure peak prompt and generation
+throughput.
 
 ## Intel XPU
 
