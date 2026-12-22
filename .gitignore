@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+.triton_ze/
+.triton_libs/
+logs/
+*.egg-info/
+build/
+dist/
+
+*.code-workspace

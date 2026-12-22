@@ -1,0 +1,550 @@
+# Local vLLM modifications developed in the vllm-xpu-build checkout
+# (upstream base blobs: 41725b2f for muse_glimmer.py, 0a499cde for
+# encoder_runner.py). Apply with scripts/apply_xpu_patches.py or with
+# `git apply` from the vLLM repo root. Re-apply after pulling upstream
+# changes; the script reports drift instead of applying blindly.
+#
+# Contents:
+# - vllm/model_executor/models/muse_glimmer.py
+#   * embed_tokens built with quant_config=quant_config, so fractional_q4
+#     checkpoints load (see scripts/patch_vllm_embed_tokens.py).
+#   * Vision tower: quantized linear layers (Column/RowParallelLinear with
+#     quant_config) instead of plain nn.Linear; _dequantize_vision_encoder_weights
+#     converts the vision encoder's int4/int8 packed weights so 4-bit/8-bit
+#     weights stay low-bit in memory. The dequantized q/k/v weights carry
+#     shard_id ("q"/"k"/"v") because the generator runs before the weight
+#     mapper, which would otherwise leave QKVParallelLinear.load_weights
+#     with shard_id=None and fall back to `getattr(self, "weight", self)`.
+#   * num_frames override via --mm-processor-kwargs (get_supported_mm_processor_kwargs
+#     + _effective_num_frames), used by the video profiling budget math.
+#   * VLLM_DEBUG_MM / VLLM_DEBUG_WEIGHT_MEMORY debug logging.
+# - vllm/v1/worker/gpu/mm/encoder_runner.py
+#   * _profiled_execute_mm_encoder: peak-memory reporting under VLLM_DEBUG_MM.
+diff --git a/vllm/model_executor/models/muse_glimmer.py b/vllm/model_executor/models/muse_glimmer.py
+index 41725b2f22..03d9920cc6 100644
+--- a/vllm/model_executor/models/muse_glimmer.py
++++ b/vllm/model_executor/models/muse_glimmer.py
+@@ -33,6 +33,7 @@ adapter/projection stack.
+ 
+ import bisect
+ import math
++import os
+ from collections.abc import Iterable, Mapping, Sequence
+ from functools import cached_property
+ from itertools import islice
+@@ -46,6 +47,7 @@ from transformers import BatchFeature, MuseGlimmerConfig, MuseGlimmerProcessor
+ 
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import CacheConfig, VllmConfig
++from vllm.logger import init_logger
+ from vllm.config.multimodal import (
+     ImageDummyOptions,
+     MultiModalDummyOptions,
+@@ -110,6 +112,8 @@ from .utils import (
+ )
+ from .vision import get_fp8_padded_hidden_size, is_vit_use_data_parallel
+ 
++logger = init_logger(__name__)
++
+ 
+ def _text_config(config):
+     """MuseGlimmer checkpoints may nest the text config under `text_config`
+@@ -194,6 +198,20 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+     def get_hf_processor(self, **kwargs: object) -> MuseGlimmerProcessor:
+         return self.ctx.get_hf_processor(MuseGlimmerProcessor, **kwargs)
+ 
++    def get_supported_mm_processor_kwargs(self) -> dict[str, set[str]]:
++        supported = super().get_supported_mm_processor_kwargs()
++        if "video" in self.supported_mm_limits:
++            supported["videos_kwargs"] = supported.get("videos_kwargs", set()) | {
++                "num_frames"
++            }
++        return supported
++
++    def _effective_num_frames(self, video_kwargs: Mapping[str, Any]) -> int:
++        override = video_kwargs.get("num_frames")
++        if override is not None:
++            return int(override)
++        return int(self.get_hf_processor().video_processor.num_frames)
++
+     def get_mm_max_tokens_per_item(
+         self,
+         seq_len: int,
+@@ -209,16 +227,37 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+             seq_len, num_videos, video_kwargs
+         )
+         max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+-        processor_groups = int(
+-            self.get_hf_processor().video_processor.num_frames
++        processor_groups = self._effective_num_frames(
++            video_kwargs
+         ) // int(video_kwargs["temporal_patch_size"])
+         whole_groups = max(1, min(processor_groups, budget // max_group_tokens))
++        video_tokens = max(
++            num_groups * tokens_per_group,
++            min(whole_groups * max_group_tokens, budget - text_tokens[1]),
++        )
++        if os.environ.get("VLLM_DEBUG_MM"):
++            logger.info(
++                "[DEBUG-MM] get_mm_max_tokens_per_item seq_len=%d num_videos=%d "
++                "| video_processor.num_frames=%s temporal_patch_size=%s "
++                "max_video_frame_tokens=%s do_resize=%s | budget=%d "
++                "processor_groups=%d whole_groups=%d num_groups=%d "
++                "tokens_per_group=%d -> video_tokens=%d",
++                seq_len,
++                num_videos,
++                int(self.get_hf_processor().video_processor.num_frames),
++                int(video_kwargs["temporal_patch_size"]),
++                max_group_tokens,
++                video_kwargs.get("do_resize"),
++                budget,
++                processor_groups,
++                whole_groups,
++                num_groups,
++                tokens_per_group,
++                video_tokens,
++            )
+         return {
+             "image": int(mm_kwargs["images_kwargs"]["max_image_tokens"]),
+-            "video": max(
+-                num_groups * tokens_per_group,
+-                min(whole_groups * max_group_tokens, budget - text_tokens[1]),
+-            ),
++            "video": video_tokens,
+         }
+ 
+     def get_image_size_with_most_features(self) -> ImageSize:
+@@ -240,6 +279,12 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+     ) -> int:
+         max_tokens = self.get_mm_max_tokens_per_item(seq_len, {"video": 1})["video"]
+         if max_encoder_tokens is None or max_encoder_tokens >= max_tokens:
++            if os.environ.get("VLLM_DEBUG_MM"):
++                logger.info(
++                    "[DEBUG-MM] get_dummy_seq_len seq_len=%d max_encoder_tokens=%s "
++                    "max_tokens=%d -> return seq_len=%d (no cap)",
++                    seq_len, max_encoder_tokens, max_tokens, seq_len,
++                )
+             return seq_len
+         video_kwargs = self._get_effective_mm_processor_kwargs({})["videos_kwargs"]
+         _, _, text_tokens = self._get_video_limits(seq_len, 1, video_kwargs)
+@@ -249,9 +294,25 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+         if not (video_kwargs["do_resize"] or _has_size_hint(overrides)):
+             num_groups = 1
+         if num_groups >= len(text_tokens):
++            if os.environ.get("VLLM_DEBUG_MM"):
++                logger.info(
++                    "[DEBUG-MM] get_dummy_seq_len seq_len=%d max_encoder_tokens=%d "
++                    "max_tokens=%d num_groups=%d >= len(text_tokens)=%d "
++                    "-> return seq_len=%d (no cap)",
++                    seq_len, max_encoder_tokens, max_tokens, num_groups,
++                    len(text_tokens), seq_len,
++                )
+             return seq_len
+         num_text_tokens = text_tokens[num_groups]
+-        return min(seq_len, max_encoder_tokens + num_text_tokens)
++        result = min(seq_len, max_encoder_tokens + num_text_tokens)
++        if os.environ.get("VLLM_DEBUG_MM"):
++            logger.info(
++                "[DEBUG-MM] get_dummy_seq_len seq_len=%d max_encoder_tokens=%d "
++                "max_tokens=%d num_groups=%d num_text_tokens=%d -> return %d",
++                seq_len, max_encoder_tokens, max_tokens, num_groups,
++                num_text_tokens, result,
++            )
++        return result
+ 
+     @cached_property
+     def _video_text_tokens(self) -> list[int]:
+@@ -271,7 +332,7 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+         media_io_kwargs = self.ctx.get_mm_config().media_io_kwargs
+         loader_frames = int(media_io_kwargs.get("video", {}).get("num_frames") or 0)
+         if loader_frames >= 0:
+-            frames = max(int(video_processor.num_frames), loader_frames)
++            frames = max(self._effective_num_frames(video_kwargs), loader_frames)
+             max_groups = round_up(frames, temporal_patch_size) // temporal_patch_size
+         tokenizer = self.get_tokenizer()
+         fps = float(video_processor.fps)
+@@ -367,6 +428,19 @@ class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessing
+             video_options,
+             int(video_kwargs["max_video_frame_tokens"]),
+         )
++        if os.environ.get("VLLM_DEBUG_MM"):
++            logger.info(
++                "[DEBUG-MM] get_dummy_mm_data seq_len=%d video: num_groups=%d "
++                "tokens_per_group=%d num_frames=%d canvas=%dx%d "
++                "(video_processor.num_frames=%s)",
++                seq_len,
++                num_groups,
++                tokens_per_group,
++                num_groups * int(video_kwargs["temporal_patch_size"]),
++                video_size.width,
++                video_size.height,
++                int(self.info.get_hf_processor().video_processor.num_frames),
++            )
+         return {
+             "image": self._get_dummy_images(
+                 width=image_size.width,
+@@ -495,6 +569,7 @@ class MuseGlimmerVisionAttention(nn.Module):
+         hidden_size: int,
+         num_heads: int,
+         prefix: str = "",
++        quant_config: QuantizationConfig | None = None,
+     ) -> None:
+         super().__init__()
+         if hidden_size % num_heads:
+@@ -508,6 +583,10 @@ class MuseGlimmerVisionAttention(nn.Module):
+         )
+         self.num_heads = divide(num_heads, self.tp_size)
+ 
++        # qkv_proj fuses q/k (int4 affine) and v (int8 symmetric); a single
++        # quant method cannot serve the mixed bits, so it stays unquantized
++        # and the checkpoint's packed weights are dequantized to bf16 at load
++        # time (see _dequantize_vision_encoder_weights).
+         self.qkv_proj = QKVParallelLinear(
+             hidden_size=hidden_size,
+             head_size=self.head_dim,
+@@ -523,6 +602,7 @@ class MuseGlimmerVisionAttention(nn.Module):
+             bias=True,
+             prefix=f"{prefix}.o_proj",
+             disable_tp=self.use_data_parallel,
++            quant_config=quant_config,
+         )
+         self.attn = MMEncoderAttention(
+             num_heads=self.num_heads,
+@@ -576,13 +656,37 @@ class MuseGlimmerVisionAttention(nn.Module):
+ 
+ 
+ class MuseGlimmerVisionMLP(nn.Module):
+-    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
++    def __init__(
++        self,
++        hidden_size: int,
++        intermediate_size: int,
++        prefix: str = "",
++        quant_config: QuantizationConfig | None = None,
++    ) -> None:
+         super().__init__()
+-        self.c_fc = nn.Linear(hidden_size, intermediate_size, bias=True)
+-        self.c_proj = nn.Linear(intermediate_size, hidden_size, bias=True)
++        self.c_fc = ColumnParallelLinear(
++            input_size=hidden_size,
++            output_size=intermediate_size,
++            bias=True,
++            prefix=f"{prefix}.c_fc",
++            quant_config=quant_config,
++        )
++        self.c_proj = RowParallelLinear(
++            input_size=intermediate_size,
++            output_size=hidden_size,
++            bias=True,
++            prefix=f"{prefix}.c_proj",
++            quant_config=quant_config,
++        )
+ 
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+-        return self.c_proj(F.gelu(self.c_fc(hidden_states)))
++        fc_out, fc_bias = self.c_fc(hidden_states)
++        if fc_bias is not None:
++            fc_out = fc_out + fc_bias
++        proj_out, proj_bias = self.c_proj(F.gelu(fc_out))
++        if proj_bias is not None:
++            proj_out = proj_out + proj_bias
++        return proj_out
+ 
+ 
+ class MuseGlimmerVisionBlock(nn.Module):
+@@ -592,6 +696,7 @@ class MuseGlimmerVisionBlock(nn.Module):
+         num_heads: int,
+         intermediate_size: int,
+         prefix: str = "",
++        quant_config: QuantizationConfig | None = None,
+     ) -> None:
+         super().__init__()
+         self.ln_1 = nn.LayerNorm(hidden_size)
+@@ -599,9 +704,15 @@ class MuseGlimmerVisionBlock(nn.Module):
+             hidden_size,
+             num_heads,
+             prefix=f"{prefix}.attn",
++            quant_config=quant_config,
+         )
+         self.ln_2 = nn.LayerNorm(hidden_size)
+-        self.mlp = MuseGlimmerVisionMLP(hidden_size, intermediate_size)
++        self.mlp = MuseGlimmerVisionMLP(
++            hidden_size,
++            intermediate_size,
++            prefix=f"{prefix}.mlp",
++            quant_config=quant_config,
++        )
+ 
+     def forward(
+         self,
+@@ -627,7 +738,12 @@ class MuseGlimmerVisionBlock(nn.Module):
+ 
+ 
+ class MuseGlimmerVisionEncoder(nn.Module):
+-    def __init__(self, config: MuseGlimmerConfig, prefix: str = "") -> None:
++    def __init__(
++        self,
++        config: MuseGlimmerConfig,
++        prefix: str = "",
++        quant_config: QuantizationConfig | None = None,
++    ) -> None:
+         super().__init__()
+         out_hidden_size = config.out_hidden_size
+         config = config.vision_config
+@@ -660,6 +776,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
+                     config.num_attention_heads,
+                     config.intermediate_size,
+                     prefix=f"{prefix}.transformer.{layer_idx}",
++                    quant_config=quant_config,
+                 )
+                 for layer_idx in range(config.num_hidden_layers)
+             ]
+@@ -1207,6 +1324,7 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
+         self.embed_tokens = VocabParallelEmbedding(
+             config.vocab_size,
+             config.hidden_size,
++            quant_config=quant_config,
+         )
+         # MuseGlimmer normalizes token embeddings with a weightless RMSNorm instead of
+         # Gemma's sqrt(hidden_size) multiplier.
+@@ -1270,6 +1388,150 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
+         return hidden_states
+ 
+ 
++def _log_weight_memory_breakdown(model: nn.Module) -> None:
++    """Debug: print the in-memory footprint of the loaded weights by dtype.
++
++    Gated by ``VLLM_DEBUG_WEIGHT_MEMORY=1``. Proves whether the quantized
++    weights stay low-bit in memory (uint8 packed = 4-bit, int8 = 8-bit) or
++    were dequantized to bf16.
++    """
++    if not os.environ.get("VLLM_DEBUG_WEIGHT_MEMORY"):
++        return
++    totals: dict[str, int] = {}
++    counts: dict[str, int] = {}
++    for p in model.parameters():
++        if p is None:
++            continue
++        key = str(p.dtype)
++        totals[key] = totals.get(key, 0) + p.numel() * p.element_size()
++        counts[key] = counts.get(key, 0) + 1
++    gib = 1024**3
++    print("\n=== [DEBUG] in-memory weight footprint by dtype ===", flush=True)
++    for key in sorted(totals, key=lambda k: -totals[k]):
++        print(
++            f"  {key:28s} {totals[key] / gib:8.3f} GiB  ({counts[key]} tensors)",
++            flush=True,
++        )
++    print(f"  {'TOTAL':28s} {sum(totals.values()) / gib:8.3f} GiB", flush=True)
++    try:
++        dev = next(p.device for p in model.parameters() if p is not None)
++        if dev.type == "xpu":
++            alloc = torch.xpu.memory_allocated(dev)
++            print(f"  torch.xpu.memory_allocated: {alloc / gib:.3f} GiB", flush=True)
++    except Exception:
++        pass
++    for path in (
++        "vision_encoder.transformer.0.attn.o_proj",
++        "vision_encoder.transformer.0.mlp.c_fc",
++        "vision_encoder.transformer.0.mlp.c_proj",
++        "vision_encoder.transformer.0.attn.qkv_proj",
++    ):
++        try:
++            mod = model.get_submodule(path)
++        except AttributeError:
++            continue
++        parts = ", ".join(
++            f"{n}={tuple(p.shape)} {p.dtype}"
++            for n, p in mod.named_parameters()
++            if p is not None and not getattr(p, "retired", False)
++        )
++        print(f"  {path}: {parts}", flush=True)
++    print("=== [DEBUG] end ===\n", flush=True)
++
++
++def _dequantize_vision_encoder_weights(
++    weights: Iterable[tuple[str, torch.Tensor]],
++) -> Iterable[tuple[str, torch.Tensor]]:
++    """Transform the vision encoder's packed weights for vLLM's quantized layers.
++
++    The Muse-Glimmer checkpoints store the vision encoder post-training
++    quantized (``packed_quant_config.json``): ``attn.{q,k,proj}`` and
++    ``mlp.fc1`` as int4 affine (``weight_packed``/``weight_scale``/
++    ``weight_min``, group 32) and ``attn.v_proj``/``mlp.fc2`` as int8
++    symmetric (``weight``/``weight_scale``, group 32).
++
++    This generator transforms the weight stream so that:
++    - ``q_proj``/``k_proj``/``v_proj`` are dequantized to bf16 ``weight``
++      (the fused ``qkv_proj`` layer is unquantized).
++    - ``proj`` (→ ``o_proj``) and ``fc1`` (→ ``c_fc``) are converted from
++      int4 affine to fractional_q4 format (``weight_packed``/``weight_scale``/
++      ``weight_offset``) so the layers keep 4-bit weights in memory.
++    - ``fc2`` (→ ``c_proj``) is passed through as int8 ``weight``/``weight_scale``
++      so the layer keeps int8 weights in memory.
++
++    The model's weight mapper then fuses ``q/k/v_proj`` into ``qkv_proj``
++    and renames ``proj``/``fc1``/``fc2`` to ``o_proj``/``c_fc``/``c_proj``.
++    """
++    pending: dict[str, dict[str, torch.Tensor]] = {}
++    for name, tensor in weights:
++        if not name.startswith("model.vision_tower."):
++            yield name, tensor
++            continue
++        module = name.rsplit(".", 1)[0]
++        suffix = name.rsplit(".", 1)[1]
++        if suffix == "weight_packed":
++            pending.setdefault(module, {})["packed"] = tensor
++        elif suffix == "weight_scale":
++            pending.setdefault(module, {})["scale"] = tensor
++        elif suffix == "weight_min":
++            pending.setdefault(module, {})["min"] = tensor
++        elif suffix == "weight" and tensor.dtype == torch.int8:
++            pending.setdefault(module, {})["int8"] = tensor
++        else:
++            yield name, tensor
++            continue
++        parts = pending.get(module)
++        if parts is None:
++            continue
++        if "packed" in parts and "scale" in parts and "min" in parts:
++            packed, scale, minv = parts["packed"], parts["scale"], parts["min"]
++            del parts["packed"], parts["scale"], parts["min"]
++            if module.endswith((".q_proj", ".k_proj")):
++                # qkv_proj is unquantized; dequantize to bf16. The shard_id
++                # must be set here: this generator runs before the weight
++                # mapper, which would otherwise stamp it on the mapped name.
++                shard_id = "q" if module.endswith(".q_proj") else "k"
++                n, k2 = packed.shape
++                k = k2 * 2
++                codes = torch.stack(
++                    [packed & 0x0F, packed >> 4], dim=-1
++                ).reshape(n, k)
++                g = scale.shape[1]
++                w = (
++                    codes.to(torch.float32).view(n, g, k // g)
++                    * scale.to(torch.float32)[..., None]
++                    + minv.to(torch.float32)[..., None]
++                ).view(n, k)
++                out = w.to(torch.bfloat16)
++                out.shard_id = shard_id
++                yield module + ".weight", out
++            else:
++                # o_proj / c_fc: keep the int4 affine packed weights in memory;
++                # the plugin converts min -> offset in process_weights_after_loading.
++                yield module + ".weight_packed", packed
++                yield module + ".weight_scale", scale
++                yield module + ".weight_min", minv
++        elif "int8" in parts and "scale" in parts:
++            int8, scale = parts["int8"], parts["scale"]
++            del parts["int8"], parts["scale"]
++            if module.endswith(".v_proj"):
++                # qkv_proj is unquantized; dequantize to bf16. See the
++                # q/k branch above for why shard_id is set here.
++                n, k = int8.shape
++                g = scale.shape[1]
++                w = (
++                    int8.to(torch.float32).view(n, g, k // g)
++                    * scale.to(torch.float32)[..., None]
++                ).view(n, k)
++                out = w.to(torch.bfloat16)
++                out.shard_id = "v"
++                yield module + ".weight", out
++            else:
++                # c_proj: keep int8 in memory.
++                yield module + ".weight", int8
++                yield module + ".weight_scale", scale
++
++
+ @MULTIMODAL_REGISTRY.register_processor(
+     MuseGlimmerMultiModalProcessor,
+     info=MuseGlimmerProcessingInfo,
+@@ -1392,6 +1654,7 @@ class MuseGlimmerForCausalLM(
+                 self.vision_encoder = MuseGlimmerVisionEncoder(
+                     config,
+                     prefix=maybe_prefix(prefix, "vision_encoder"),
++                    quant_config=quant_config,
+                 )
+                 self.vision_adapter = MuseGlimmerVisionAdapter(config)
+                 self.vision_projection = nn.Linear(
+@@ -1518,7 +1781,10 @@ class MuseGlimmerForCausalLM(
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         loader = AutoWeightsLoader(self)
+-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
++        weights = _dequantize_vision_encoder_weights(weights)
++        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
++        _log_weight_memory_breakdown(self)
++        return loaded
+ 
+     def get_mm_mapping(self) -> MultiModelKeys:
+         """Get the module prefix in multimodal models"""
+diff --git a/vllm/v1/worker/gpu/mm/encoder_runner.py b/vllm/v1/worker/gpu/mm/encoder_runner.py
+index 0a499cde25..5277a68060 100644
+--- a/vllm/v1/worker/gpu/mm/encoder_runner.py
++++ b/vllm/v1/worker/gpu/mm/encoder_runner.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ import threading
+ import time
+ from collections.abc import Collection
+@@ -147,7 +148,7 @@ class EncoderRunner:
+                 dummy_modality,
+                 encoder_budget,
+             )
+-            self.execute_mm_encoder(single_input)
++            self._profiled_execute_mm_encoder(single_input, "single-item")
+ 
+         for modality_inputs in budget.get_dummy_encoder_profile_modality_inputs(
+             dummy_mm_inputs
+@@ -157,9 +158,11 @@ class EncoderRunner:
+                 len(modality_inputs),
+                 modality_inputs[0][0],
+             )
+-            self.execute_mm_encoder(modality_inputs)
++            self._profiled_execute_mm_encoder(modality_inputs, "modality")
+ 
+-        dummy_encoder_outputs = self.execute_mm_encoder(dummy_mm_inputs)
++        dummy_encoder_outputs = self._profiled_execute_mm_encoder(
++            dummy_mm_inputs, "batch"
++        )
+ 
+         sanity_check_mm_encoder_outputs(
+             dummy_encoder_outputs,
+@@ -181,6 +184,35 @@ class EncoderRunner:
+             format_gib(cache_bytes),
+         )
+ 
++    def _profiled_execute_mm_encoder(
++        self,
++        mm_inputs: list[tuple[str, MultiModalKwargsItem]],
++        label: str,
++    ):
++        """Run the encoder and, under VLLM_DEBUG_MM, report the peak memory
++        the run consumed, so the log shows what the profiling costs."""
++        if not os.environ.get("VLLM_DEBUG_MM"):
++            return self.execute_mm_encoder(mm_inputs)
++        # Device-agnostic peak-memory probe (XPU or CUDA).
++        dev = torch.xpu if torch.xpu.is_available() else (
++            torch.cuda if torch.cuda.is_available() else None
++        )
++        if dev is None:
++            return self.execute_mm_encoder(mm_inputs)
++        dev.reset_peak_memory_stats()
++        before = dev.memory_allocated()
++        outputs = self.execute_mm_encoder(mm_inputs)
++        peak = dev.max_memory_allocated()
++        logger.info(
++            "[DEBUG-MM] encoder profiling %s: peak %s GiB "
++            "(delta %s GiB over pre-profile %s GiB)",
++            label,
++            format_gib(peak),
++            format_gib(peak - before),
++            format_gib(before),
++        )
++        return outputs
++
+     @torch.inference_mode()
+     def execute_mm_encoder(
+         self, mm_kwargs: list[tuple[str, MultiModalKwargsItem]]
