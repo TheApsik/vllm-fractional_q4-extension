@@ -23,7 +23,7 @@
 #   --kv-cpu-bytes-to-use <n> CPU-tier budget for KV offload (default: 10 GiB).
 #   --log-file <path>         Tee stdout/stderr here (default: logs/serve-dflash-<ts>.log,
 #                             or empty string to disable).
-#   --debug / --no-debug      DEBUG logging + iteration details (default: on).
+#   --debug / --no-debug      DEBUG logging + iteration details (default: off).
 #   SERVED_MODEL_NAME, PORT, GPU_MEMORY_UTILIZATION, MAX_MODEL_LEN,
 #   MAX_NUM_BATCHED_TOKENS, KV_CACHE_DTYPE, MM_PROCESSOR_KWARGS,
 #   KV_OFFLOAD_DIR, KV_CPU_BYTES_TO_USE, LOG_FILE, DEBUG
@@ -93,7 +93,7 @@ if [[ -n "${MAX_MODEL_LEN:-}" && -z "${VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS+
 fi
 
 EXTRA_DEBUG_ARGS=()
-if [[ "${DEBUG:-1}" != "0" ]]; then
+if [[ "${DEBUG:-0}" != "0" ]]; then
   export VLLM_LOGGING_LEVEL=DEBUG
   EXTRA_DEBUG_ARGS+=(--enable-logging-iteration-details)
 fi

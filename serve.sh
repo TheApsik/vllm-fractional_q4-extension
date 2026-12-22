@@ -20,7 +20,7 @@
 #   --kv-cpu-bytes-to-use <n> CPU-tier budget for KV offload (default: 10 GiB).
 #   --log-file <path>         Tee stdout/stderr here (default: logs/serve-<ts>.log,
 #                             or empty string to disable).
-#   --debug / --no-debug      DEBUG logging + iteration details (default: on).
+#   --debug / --no-debug      DEBUG logging + iteration details (default: off).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -81,7 +81,7 @@ if [[ -n "${MAX_MODEL_LEN:-}" && -z "${VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS+
 fi
 
 EXTRA_DEBUG_ARGS=()
-if [[ "${DEBUG:-1}" != "0" ]]; then
+if [[ "${DEBUG:-0}" != "0" ]]; then
   export VLLM_LOGGING_LEVEL=DEBUG
   EXTRA_DEBUG_ARGS+=(--enable-logging-iteration-details)
 fi
